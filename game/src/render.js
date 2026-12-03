@@ -2,9 +2,15 @@
 // tyre stacks, skid marks, smoke, sparks, the six car silhouettes and the
 // speed streaks. Everything is drawn from the live race state — the
 // screenshots are the game, not a mock-up.
+//
+// The static world (ground, road, and the whole trackside scenery system)
+// is baked once per track into an offscreen canvas at 0.75 scale; a frame
+// is then one drawImage plus the dynamic layer (skids, smoke, sparks,
+// cars). The bake is seeded end to end, so frames stay byte-identical.
 import { VIEW_W, VIEW_H, PALETTE, CAR_LENGTH, CAR_WIDTH } from './config.js';
 import { CARS } from './race-state.js';
 import { pointAt, headingAt } from './tracks.js';
+import { getScenery, makeNoise2D } from './scenery.js';
 import { drawHUD } from './hud.js';
 
 // Car silhouettes, drawn pointing +x. Six bodies, six different shapes.
@@ -204,59 +210,549 @@ function drawKerbs(ctx, track) {
   }
 }
 
-export function drawWorld(ctx, race, effects, camera) {
-  const { track } = race;
-  const view = camera.view;
-  ctx.save();
-  // Grass over the whole visible world rect (the camera shows a moving
-  // window of the world, not a fixed 1280x720 slice of it).
-  ctx.fillStyle = PALETTE.grass;
-  ctx.fillRect(view.x0, view.y0, view.x1 - view.x0, view.y1 - view.y0);
-  // Runoff ring + asphalt.
-  trackPath(ctx, track.pts);
-  ctx.strokeStyle = PALETTE.runoff;
-  ctx.lineWidth = track.width + 34;
-  ctx.lineJoin = 'round';
-  ctx.stroke();
-  trackPath(ctx, track.pts);
-  ctx.strokeStyle = PALETTE.asphalt;
-  ctx.lineWidth = track.width;
-  ctx.stroke();
-  trackPath(ctx, track.pts);
-  ctx.strokeStyle = PALETTE.asphaltInner;
-  ctx.lineWidth = track.width - 22;
-  ctx.stroke();
-  // Kerbs on the sharp corners.
-  drawKerbs(ctx, track);
-  // Edge lines and centre dashes.
-  strokePolyline(ctx, offsetPoints(track.pts, track.width / 2 - 7), 3, PALETTE.edgeLine);
-  strokePolyline(ctx, offsetPoints(track.pts, -track.width / 2 + 7), 3, PALETTE.edgeLine);
-  strokePolyline(ctx, track.pts, 3, PALETTE.centreLine, [26, 34]);
-  drawStartLine(ctx, track);
-  drawBrakeMarkers(ctx, track);
-  // Tyre stacks at the hairpins.
+// ---- Static layer bake ----
+
+// One radial-gradient blob sprite, pre-rendered once and drawn under
+// every tree, stand and building — soft shadows without shadowBlur.
+let shadowSprite = null;
+function blobShadow(c, x, y, rx, ry) {
+  if (!shadowSprite) {
+    const cv = document.createElement('canvas');
+    cv.width = 128;
+    cv.height = 128;
+    const g = cv.getContext('2d');
+    const grad = g.createRadialGradient(64, 64, 6, 64, 64, 62);
+    grad.addColorStop(0, 'rgba(0,0,0,0.32)');
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 128, 128);
+    shadowSprite = cv;
+  }
+  c.drawImage(shadowSprite, x - rx, y - ry, rx * 2, ry * 2);
+}
+
+// A seamless fBm tint tile (the lattice wraps at 8 cells): light and dark
+// mottling from the same noise family that placed the scenery, so the
+// ground reads as one continuous terrain instead of a flat fill.
+function makeTintTile(track) {
+  const S = 256;
+  const period = 8;
+  const noise = makeNoise2D((track.id.length * 31337 + 7) ^ 0x51ab, period);
+  const cv = document.createElement('canvas');
+  cv.width = S;
+  cv.height = S;
+  const c = cv.getContext('2d');
+  const img = c.createImageData(S, S);
+  for (let y = 0; y < S; y += 1) {
+    for (let x = 0; x < S; x += 1) {
+      const v = noise((x / S) * period, (y / S) * period);
+      const d = (v - 0.5) * 2;
+      const idx = (y * S + x) * 4;
+      img.data[idx] = d >= 0 ? 255 : 0;
+      img.data[idx + 1] = d >= 0 ? 255 : 0;
+      img.data[idx + 2] = d >= 0 ? 240 : 10;
+      img.data[idx + 3] = Math.abs(d) * 34;
+    }
+  }
+  c.putImageData(img, 0, 0);
+  return cv;
+}
+
+function applyTint(c, track) {
+  const b = track.bounds;
+  const pat = c.createPattern(makeTintTile(track), 'repeat');
+  if (!pat) return;
+  c.fillStyle = pat;
+  c.fillRect(
+    b.minX - STATIC_PAD, b.minY - STATIC_PAD,
+    b.maxX - b.minX + STATIC_PAD * 2, b.maxY - b.minY + STATIC_PAD * 2,
+  );
+}
+
+function pathFromPoints(c, pts) {
+  c.beginPath();
+  c.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i += 1) c.lineTo(pts[i][0], pts[i][1]);
+  c.closePath();
+}
+
+// Ray-cast point-in-polygon, used on the coastal track to keep trees and
+// bushes on the island (their placement only knows the road, not the sea).
+function pointInPolygon(pts, x, y) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i, i += 1) {
+    const xi = pts[i][0];
+    const yi = pts[i][1];
+    const xj = pts[j][0];
+    const yj = pts[j][1];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+// Mow stripes: alternating bands anchored to the world (rotated about the
+// bounds centre, which never moves), clipped by the caller to the land.
+function drawStripes(c, track, scenery) {
+  const b = track.bounds;
+  c.save();
+  c.translate((b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2);
+  c.rotate(scenery.stripeAngle);
+  const D = 5600;
+  const w = scenery.stripeWidth;
+  for (let x = -D, k = 0; x < D; x += w, k += 1) {
+    c.fillStyle = k % 2 === 0 ? 'rgba(255,255,255,0.055)' : 'rgba(0,0,0,0.09)';
+    c.fillRect(x, -D, w, D * 2);
+  }
+  c.restore();
+}
+
+function drawTrap(c, t) {
+  c.fillStyle = PALETTE.gravel;
+  for (const b of t.blobs) {
+    c.beginPath();
+    c.arc(t.x + b.dx, t.y + b.dy, b.r, 0, Math.PI * 2);
+    c.fill();
+  }
+  c.fillStyle = PALETTE.gravelDot;
+  for (const d of t.dots) {
+    c.beginPath();
+    c.arc(t.x + d.dx, t.y + d.dy, d.r, 0, Math.PI * 2);
+    c.fill();
+  }
+}
+
+function drawStack(c, s) {
+  blobShadow(c, s.x, s.y + 5, 27, 15);
+  const [main, alt] = s.scheme;
+  const rings = [[0, 0, 15, main], [-5, -11, 12.5, alt], [4, -21, 10, main]];
+  for (const [dx, dy, r, col] of rings) {
+    c.fillStyle = col;
+    c.beginPath();
+    c.arc(s.x + dx, s.y + dy, r, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = 'rgba(0,0,0,0.35)';
+    c.beginPath();
+    c.arc(s.x + dx, s.y + dy, r * 0.45, 0, Math.PI * 2);
+    c.fill();
+  }
+}
+
+const BOARD_STYLES = [
+  { bg: '#17202b', fg: '#ffffff', edge: '#ffd23e' },
+  { bg: '#ffd23e', fg: '#17202b', edge: '#17202b' },
+  { bg: '#f2ede0', fg: '#c22f27', edge: '#17202b' },
+];
+
+function drawBoard(c, board) {
+  const st = BOARD_STYLES[board.style];
+  c.save();
+  c.translate(board.x, board.y);
+  c.rotate(board.h);
+  if (Math.cos(board.h) < 0) c.rotate(Math.PI);
+  blobShadow(c, 6, 16, 112, 15);
+  c.fillStyle = '#3a3f45';
+  c.fillRect(-84, 8, 8, 22);
+  c.fillRect(76, 8, 8, 22);
+  c.fillStyle = st.bg;
+  c.fillRect(-105, -24, 210, 48);
+  c.strokeStyle = st.edge;
+  c.lineWidth = 3;
+  c.strokeRect(-105, -24, 210, 48);
+  c.fillStyle = st.fg;
+  c.font = '800 29px system-ui, sans-serif';
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  c.fillText(board.word, 0, 1);
+  c.restore();
+  c.textBaseline = 'alphabetic';
+}
+
+function drawBrakeBoard(c, bb) {
+  c.save();
+  c.translate(bb.x, bb.y);
+  c.rotate(bb.h + Math.PI / 2);
+  c.fillStyle = '#f2ede0';
+  c.fillRect(-27, -18, 54, 36);
+  c.strokeStyle = '#c22f27';
+  c.lineWidth = 4;
+  c.strokeRect(-27, -18, 54, 36);
+  c.fillStyle = '#17202b';
+  c.font = '800 24px system-ui, sans-serif';
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  c.fillText(bb.text, 0, 1);
+  c.restore();
+  c.textBaseline = 'alphabetic';
+}
+
+function drawCone(c, cone) {
+  c.fillStyle = '#e86a2e';
+  c.beginPath();
+  c.moveTo(cone.x, cone.y - 10);
+  c.lineTo(cone.x + 8, cone.y + 7);
+  c.lineTo(cone.x - 8, cone.y + 7);
+  c.closePath();
+  c.fill();
+  c.fillStyle = '#f2ede0';
+  c.fillRect(cone.x - 5.5, cone.y - 1, 11, 3.5);
+}
+
+function drawPost(c, post) {
+  c.save();
+  c.translate(post.x, post.y);
+  c.rotate(post.h);
+  c.fillStyle = '#e8e6da';
+  c.fillRect(-3, -8, 6, 16);
+  c.fillStyle = '#d8443c';
+  c.fillRect(-3, -8, 6, 6);
+  c.restore();
+}
+
+function drawGantry(c, g) {
+  c.save();
+  c.translate(g.x, g.y);
+  c.rotate(g.h);
+  // Posts on both kerbs.
+  c.fillStyle = '#2b3442';
+  c.fillRect(-7, -g.half - 12, 14, 24);
+  c.fillRect(-7, g.half - 12, 14, 24);
+  // Banner across the road, ahead of the start band (never over it).
+  c.fillStyle = PALETTE.boardNavy;
+  c.fillRect(-17, -g.half - 12, 34, (g.half + 12) * 2);
+  c.strokeStyle = PALETTE.hudAccent;
+  c.lineWidth = 3;
+  c.strokeRect(-17, -g.half - 12, 34, (g.half + 12) * 2);
+  c.rotate(Math.PI / 2);
+  if (Math.cos(g.h) < 0) c.rotate(Math.PI);
+  c.fillStyle = '#ffffff';
+  c.font = '800 25px system-ui, sans-serif';
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  c.fillText(g.text, 0, 0, g.half * 2 - 16);
+  c.restore();
+  c.textBaseline = 'alphabetic';
+}
+
+function drawStand(c, stand) {
+  c.save();
+  c.translate(stand.x, stand.y);
+  c.rotate(stand.h);
+  blobShadow(c, 10, 12, stand.w / 2, stand.d / 2);
+  // Concrete base + tiered bench block.
+  c.fillStyle = PALETTE.concrete;
+  c.fillRect(-stand.w / 2, -stand.d / 2, stand.w, stand.d);
+  c.fillStyle = '#98a0a8';
+  c.fillRect(-stand.w / 2 + 8, -stand.d / 2 + 8, stand.w - 16, stand.d - 16);
+  // The crowd: clothing-palette dots on the bench rows (~20% empty seats
+  // were left at generation time).
+  for (const d of stand.dots) {
+    c.fillStyle = d.color;
+    c.beginPath();
+    c.arc(d.dx, d.dy, 3.4, 0, Math.PI * 2);
+    c.fill();
+  }
+  // Roof over the back rows, accent stripe on its front edge.
+  const yRoof = stand.side > 0 ? stand.d / 2 - 30 : -stand.d / 2;
+  c.fillStyle = '#2b3442';
+  c.fillRect(-stand.w / 2 - 6, yRoof, stand.w + 12, 30);
+  c.fillStyle = PALETTE.hudAccent;
+  c.fillRect(-stand.w / 2 - 6, stand.side > 0 ? yRoof : yRoof + 24, stand.w + 12, 6);
+  // Fence line along the front.
+  const front = -stand.side * (stand.d / 2);
+  c.strokeStyle = 'rgba(255,255,255,0.65)';
+  c.lineWidth = 2;
+  c.beginPath();
+  c.moveTo(-stand.w / 2, front);
+  c.lineTo(stand.w / 2, front);
+  c.stroke();
+  c.restore();
+}
+
+function drawPits(c, pits) {
+  // Pit wall between the building and the road.
+  c.strokeStyle = 'rgba(242,237,224,0.8)';
+  c.lineWidth = 5;
+  c.beginPath();
+  c.moveTo(pits.wall.x1, pits.wall.y1);
+  c.lineTo(pits.wall.x2, pits.wall.y2);
+  c.stroke();
+  // Parked cars in front of the garages.
+  for (const car of pits.cars) {
+    c.save();
+    c.translate(car.x, car.y);
+    c.rotate(car.h);
+    drawCarShape(c, CARS[car.carIndex], 0.92);
+    c.restore();
+  }
+  // The building itself.
+  c.save();
+  c.translate(pits.x, pits.y);
+  c.rotate(pits.h);
+  if (Math.cos(pits.h) < 0) c.rotate(Math.PI);
+  blobShadow(c, 8, 10, 165, 48);
+  c.fillStyle = '#46505e';
+  c.fillRect(-160, -44, 320, 88);
+  c.fillStyle = '#2b3442';
+  c.fillRect(-160, -44, 320, 26);
+  c.fillStyle = '#ffffff';
+  c.font = '800 30px system-ui, sans-serif';
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  c.fillText('PITS', 0, -30);
+  c.fillStyle = '#59636f';
+  for (let i = 0; i < 4; i += 1) c.fillRect(-148 + i * 76, -8, 62, 44);
+  c.restore();
+  c.textBaseline = 'alphabetic';
+}
+
+function drawBoat(c, boat) {
+  c.save();
+  c.translate(boat.x, boat.y);
+  c.rotate(boat.h);
+  c.fillStyle = '#7a4a26';
+  c.beginPath();
+  c.ellipse(0, 0, 17, 8, 0, 0, Math.PI * 2);
+  c.fill();
+  c.fillStyle = boat.sail;
+  c.beginPath();
+  c.moveTo(0, -20);
+  c.lineTo(0, 0);
+  c.lineTo(13, 0);
+  c.closePath();
+  c.fill();
+  c.restore();
+}
+
+function drawDock(c, dock) {
+  c.save();
+  c.translate(dock.x, dock.y);
+  c.rotate(dock.h);
+  // Planks running from well inside the beach out to open water, so the
+  // dock never floats detached from the shore.
+  const y0 = dock.side > 0 ? -160 : -125;
+  c.fillStyle = '#8a6844';
+  c.fillRect(-16, y0, 32, 285);
+  c.strokeStyle = 'rgba(0,0,0,0.25)';
+  c.lineWidth = 2;
+  for (let i = 1; i < 14; i += 1) {
+    c.beginPath();
+    c.moveTo(-16, y0 + i * 20);
+    c.lineTo(16, y0 + i * 20);
+    c.stroke();
+  }
+  c.restore();
+}
+
+// Paint the whole static world — ground, road and every piece of
+// trackside scenery — into the bake canvas, in world coordinates.
+function bakeStatic(c, track, scenery) {
+  const theme = scenery.theme;
+  const b = track.bounds;
+  // The ground rect is padded past the track bounds: the camera can see
+  // up to ~680 px beyond them at the widest zoom, and unpainted world
+  // would show as black frame edges.
+  const gx = b.minX - STATIC_PAD;
+  const gy = b.minY - STATIC_PAD;
+  const bw = b.maxX - b.minX + STATIC_PAD * 2;
+  const bh = b.maxY - b.minY + STATIC_PAD * 2;
+  // ---- Ground (per theme) ----
+  if (theme.water) {
+    // Coastal: open sea, then the island — sand rim, grass interior.
+    c.fillStyle = PALETTE.water;
+    c.fillRect(gx, gy, bw, bh);
+    applyTint(c, track);
+    for (const boat of scenery.boats) drawBoat(c, boat);
+    pathFromPoints(c, scenery.island.outer);
+    c.fillStyle = PALETTE.sand;
+    c.fill();
+    pathFromPoints(c, scenery.island.inner);
+    c.fillStyle = theme.ground;
+    c.fill();
+    c.save();
+    pathFromPoints(c, scenery.island.inner);
+    c.clip();
+    applyTint(c, track);
+    drawStripes(c, track, scenery);
+    c.restore();
+  } else {
+    c.fillStyle = theme.ground;
+    c.fillRect(gx, gy, bw, bh);
+    applyTint(c, track);
+    c.save();
+    c.beginPath();
+    c.rect(gx, gy, bw, bh);
+    c.clip();
+    drawStripes(c, track, scenery);
+    c.restore();
+  }
+  // ---- Terrain patches (clipped to the island on the coastal track, so
+  // a patch can soften the grass but never float in the sea) ----
+  if (theme.water) {
+    c.save();
+    pathFromPoints(c, scenery.island.inner);
+    c.clip();
+  }
+  for (const p of scenery.patches) {
+    c.save();
+    c.translate(p.x, p.y);
+    c.rotate(p.rot);
+    c.fillStyle = p.dark ? theme.patchDark : theme.patchLight;
+    c.globalAlpha = 0.55;
+    c.beginPath();
+    c.ellipse(0, 0, p.rx, p.ry, 0, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+  c.globalAlpha = 1;
+  if (theme.water) c.restore();
+  // ---- Lagoon + dock (coastal) ----
+  if (scenery.lake) {
+    const L = scenery.lake;
+    c.fillStyle = PALETTE.sand;
+    c.beginPath();
+    c.ellipse(L.x, L.y, L.rx + 16, L.ry + 16, 0, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = PALETTE.water;
+    c.beginPath();
+    c.ellipse(L.x, L.y, L.rx, L.ry, 0, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = PALETTE.waterLight;
+    c.beginPath();
+    c.ellipse(L.x - L.rx * 0.18, L.y - L.ry * 0.18, L.rx * 0.62, L.ry * 0.62, 0, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = 'rgba(255,255,255,0.5)';
+    c.lineWidth = 3;
+    for (const s of L.sparkles) {
+      c.beginPath();
+      c.moveTo(L.x + s.dx - s.len / 2, L.y + s.dy);
+      c.lineTo(L.x + s.dx + s.len / 2, L.y + s.dy);
+      c.stroke();
+    }
+  }
+  if (scenery.dock) drawDock(c, scenery.dock);
+  // ---- Road: runoff ring, asphalt, inner tone ----
+  trackPath(c, track.pts);
+  c.strokeStyle = PALETTE.runoff;
+  c.lineWidth = track.width + 34;
+  c.lineJoin = 'round';
+  c.stroke();
+  trackPath(c, track.pts);
+  c.strokeStyle = PALETTE.asphalt;
+  c.lineWidth = track.width;
+  c.stroke();
+  trackPath(c, track.pts);
+  c.strokeStyle = PALETTE.asphaltInner;
+  c.lineWidth = track.width - 22;
+  c.stroke();
+  // Painted circuit name on the asphalt of a quiet straight.
+  if (scenery.paint) {
+    c.save();
+    c.translate(scenery.paint.x, scenery.paint.y);
+    c.rotate(scenery.paint.h);
+    if (Math.cos(scenery.paint.h) < 0) c.rotate(Math.PI);
+    c.fillStyle = 'rgba(255,255,255,0.10)';
+    c.font = '900 96px system-ui, sans-serif';
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillText(scenery.paint.text, 0, 0);
+    c.restore();
+    c.textBaseline = 'alphabetic';
+  }
+  // ---- Corner furniture: traps, kerbs, lines, markers ----
+  for (const t of scenery.traps) drawTrap(c, t);
+  drawKerbs(c, track);
+  strokePolyline(c, offsetPoints(track.pts, track.width / 2 - 7), 3, PALETTE.edgeLine);
+  strokePolyline(c, offsetPoints(track.pts, -track.width / 2 + 7), 3, PALETTE.edgeLine);
+  strokePolyline(c, track.pts, 3, PALETTE.centreLine, [26, 34]);
+  drawStartLine(c, track);
+  if (scenery.gantry) drawGantry(c, scenery.gantry);
+  drawBrakeMarkers(c, track);
+  for (const bb of scenery.brakeBoards) drawBrakeBoard(c, bb);
+  for (const cone of scenery.cones) drawCone(c, cone);
+  for (const post of scenery.posts) drawPost(c, post);
+  // Tyre stacks: v1's dark rings at the brake markers, v2's coloured
+  // stacks on the apex outsides.
   for (const t of track.tyres) {
-    if (t.x < view.x0 - 40 || t.x > view.x1 + 40 || t.y < view.y0 - 40 || t.y > view.y1 + 40) continue;
-    ctx.fillStyle = '#22262b';
-    ctx.beginPath();
-    ctx.arc(t.x, t.y, 13, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#5a6068';
-    ctx.lineWidth = 3;
-    ctx.stroke();
+    c.fillStyle = '#22262b';
+    c.beginPath();
+    c.arc(t.x, t.y, 13, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = '#5a6068';
+    c.lineWidth = 3;
+    c.stroke();
   }
-  // Trees.
+  for (const s of scenery.stacks) drawStack(c, s);
+  // ---- Vegetation: bushes, then trees with blob shadows ----
+  const inLake = (x, y) => {
+    if (!scenery.lake) return false;
+    const L = scenery.lake;
+    const dx = (x - L.x) / (L.rx + 30);
+    const dy = (y - L.y) / (L.ry + 30);
+    return dx * dx + dy * dy < 1;
+  };
+  const onLand = (x, y) => (!theme.water || pointInPolygon(scenery.island.inner, x, y)) && !inLake(x, y);
+  for (const bush of scenery.bushes) {
+    if (!onLand(bush.x, bush.y)) continue;
+    c.fillStyle = bush.top ? theme.treeB : theme.bush;
+    c.beginPath();
+    c.arc(bush.x, bush.y, bush.r, 0, Math.PI * 2);
+    c.fill();
+  }
   for (const t of track.trees) {
-    if (t.x < view.x0 - 60 || t.x > view.x1 + 60 || t.y < view.y0 - 60 || t.y > view.y1 + 60) continue;
-    ctx.fillStyle = t.shade > 0.5 ? '#1f4d24' : '#2a6130';
-    ctx.beginPath();
-    ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
-    ctx.beginPath();
-    ctx.arc(t.x - t.r * 0.3, t.y - t.r * 0.3, t.r * 0.55, 0, Math.PI * 2);
-    ctx.fill();
+    if (!onLand(t.x, t.y)) continue;
+    blobShadow(c, t.x + 5, t.y + 7, t.r * 1.05, t.r * 0.8);
+    c.fillStyle = t.shade > 0.5 ? theme.treeA : theme.treeB;
+    c.beginPath();
+    c.arc(t.x, t.y, t.r, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = 'rgba(255,255,255,0.08)';
+    c.beginPath();
+    c.arc(t.x - t.r * 0.3, t.y - t.r * 0.3, t.r * 0.55, 0, Math.PI * 2);
+    c.fill();
   }
+  // ---- Structures last, so they sit in front of the vegetation ----
+  for (const board of scenery.boards) drawBoard(c, board);
+  if (scenery.stand) drawStand(c, scenery.stand);
+  if (scenery.pits) drawPits(c, scenery.pits);
+}
+
+const STATIC_SCALE = 0.68;
+const STATIC_PAD = 560;
+const staticCache = new WeakMap();
+
+function getStaticLayer(track) {
+  let layer = staticCache.get(track);
+  if (layer) return layer;
+  const scenery = getScenery(track);
+  const b = track.bounds;
+  const w = b.maxX - b.minX + STATIC_PAD * 2;
+  const h = b.maxY - b.minY + STATIC_PAD * 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(w * STATIC_SCALE);
+  canvas.height = Math.ceil(h * STATIC_SCALE);
+  const c = canvas.getContext('2d');
+  c.setTransform(
+    STATIC_SCALE, 0, 0, STATIC_SCALE,
+    -(b.minX - STATIC_PAD) * STATIC_SCALE, -(b.minY - STATIC_PAD) * STATIC_SCALE,
+  );
+  bakeStatic(c, track, scenery);
+  layer = { canvas, x: b.minX - STATIC_PAD, y: b.minY - STATIC_PAD, w, h };
+  staticCache.set(track, layer);
+  return layer;
+}
+
+export function drawWorld(ctx, race, effects, camera) {
+  // The whole static world arrives as one baked image; only the dynamic
+  // layer (skids, smoke, sparks, cars) is drawn per frame.
+  const layer = getStaticLayer(race.track);
+  ctx.save();
+  // Safety net: paint the theme ground over the whole view first, so no
+  // camera position can ever show unpainted world at the frame edges.
+  const theme = getScenery(race.track).theme;
+  const view = camera.view;
+  ctx.fillStyle = theme.water ? PALETTE.water : theme.ground;
+  ctx.fillRect(view.x0, view.y0, view.x1 - view.x0, view.y1 - view.y0);
+  ctx.drawImage(layer.canvas, layer.x, layer.y, layer.w, layer.h);
   // Skid marks.
   ctx.strokeStyle = 'rgba(20,20,22,0.5)';
   ctx.lineWidth = 5;
