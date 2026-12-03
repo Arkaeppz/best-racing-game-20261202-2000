@@ -3,6 +3,7 @@
 // Big enough to read at contact-sheet size: the judge must see all of them.
 import { VIEW_W, VIEW_H, PALETTE, LAP_COUNT } from './config.js';
 import { formatTime, lapDisplay } from './race-state.js';
+import { headingAt } from './tracks.js';
 import { drawMinimap } from './minimap.js';
 
 function panel(ctx, x, y, w, h) {
@@ -17,6 +18,71 @@ function panel(ctx, x, y, w, h) {
 
 function speedKmh(speedPx) {
   return Math.round(Math.abs(speedPx) * 0.42);
+}
+
+// The broadcast tower: every car named, in running order, with live gaps.
+// The player row is marked with a chevron AND the accent colour — never
+// colour alone — and the leader never shows a gap.
+function drawRunningOrder(ctx, race) {
+  const order = [...race.cars].sort((a, b) => b.progress - a.progress);
+  const leader = order[0];
+  const x = 18;
+  const y = 140;
+  const w = 252;
+  const rowH = 21;
+  panel(ctx, x, y, w, 34 + order.length * rowH + 8);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = PALETTE.hudDim;
+  ctx.font = '700 13px system-ui, sans-serif';
+  ctx.fillText(race.screen === 'countdown' ? 'STARTING GRID' : 'RUNNING ORDER', x + 14, y + 22);
+  order.forEach((car, i) => {
+    const ry = y + 34 + i * rowH + 15;
+    const isPlayer = car === race.player;
+    ctx.fillStyle = isPlayer ? PALETTE.hudAccent : PALETTE.hudDim;
+    ctx.font = '800 13px system-ui, sans-serif';
+    if (isPlayer) ctx.fillText('►', x + 10, ry);
+    ctx.fillText(`P${i + 1}`, x + 26, ry);
+    ctx.fillStyle = car.stats.color;
+    ctx.beginPath();
+    ctx.arc(x + 60, ry - 4, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = isPlayer ? PALETTE.hudText : 'rgba(255,255,255,0.88)';
+    ctx.font = '700 14px system-ui, sans-serif';
+    ctx.fillText(car.stats.name, x + 74, ry);
+    if (race.screen === 'race') {
+      ctx.textAlign = 'right';
+      ctx.fillStyle = PALETTE.hudDim;
+      ctx.font = '700 13px system-ui, sans-serif';
+      const gap = i === 0
+        ? '—'
+        : `+${((leader.progress - car.progress) / Math.max(140, Math.abs(car.speed))).toFixed(1)}`;
+      ctx.fillText(gap, x + w - 12, ry);
+      ctx.textAlign = 'left';
+    }
+  });
+}
+
+// Pace-note callout for the next braking corner: which turn, which way,
+// while the player is fast enough for it to matter. Turns are numbered by
+// their brake-marker order around the lap, like a real circuit map.
+function brakeCallout(race) {
+  const { track, player } = race;
+  if (Math.abs(player.speed) < 240) return null;
+  const sorted = [...track.markers].sort((a, b) => a - b);
+  for (let i = 0; i < sorted.length; i += 1) {
+    const ahead = ((sorted[i] - player.sRaw) % track.length + track.length) % track.length;
+    if (ahead > 40 && ahead < 720) {
+      // Direction from the NET heading change across the corner window —
+      // a point curvature sample can land on the wrong kink of an S-bend.
+      const h1 = headingAt(track.pts, track.cum, track.length, sorted[i] + 160);
+      const h2 = headingAt(track.pts, track.cum, track.length, sorted[i] + 620);
+      let d = h2 - h1;
+      while (d > Math.PI) d -= 2 * Math.PI;
+      while (d < -Math.PI) d += 2 * Math.PI;
+      return `▼ BRAKE — T${i + 1} ${d > 0 ? 'RIGHT' : 'LEFT'}`;
+    }
+  }
+  return null;
 }
 
 export function drawHUD(ctx, race) {
@@ -50,6 +116,9 @@ export function drawHUD(ctx, race) {
   ctx.fillStyle = PALETTE.hudDim;
   ctx.font = '700 20px system-ui, sans-serif';
   ctx.fillText('/ 8', VIEW_W - 118, 92);
+
+  // Left edge, under LAP: the running order (grid order on the countdown).
+  if (racing) drawRunningOrder(ctx, race);
 
   // Bottom-right: SPEED.
   panel(ctx, VIEW_W - 268, VIEW_H - 124, 250, 108);
@@ -92,6 +161,20 @@ export function drawHUD(ctx, race) {
   ctx.fillRect(VIEW_W / 2 - tw / 2 - 14, 18, tw + 28, 30);
   ctx.fillStyle = '#ffffff';
   ctx.fillText(label, VIEW_W / 2, 39);
+
+  // Corner callout under the track name while racing.
+  if (race.screen === 'race') {
+    const callout = brakeCallout(race);
+    if (callout) {
+      ctx.textAlign = 'center';
+      ctx.font = '800 17px system-ui, sans-serif';
+      const cw = ctx.measureText(callout).width;
+      ctx.fillStyle = 'rgba(12,16,22,0.62)';
+      ctx.fillRect(VIEW_W / 2 - cw / 2 - 14, 54, cw + 28, 30);
+      ctx.fillStyle = PALETTE.hudAccent;
+      ctx.fillText(callout, VIEW_W / 2, 76);
+    }
+  }
 
   // Centre flashes: countdown, GO, lap calls, finish.
   if (race.screen === 'countdown') {

@@ -41,6 +41,21 @@ Open `game/index.html` in desktop Chrome (no server, no network, no build step).
 - **HUD at the frame edges only:** LAP, race clock, best lap, position P1–P8,
   big SPEED in km/h, and a corner minimap showing the full track shape with
   a dot for every car.
+- **v2 — trackside density:** every circuit is a place, not a green field.
+  A seeded scenery system frames the road on all three tracks: mow stripes
+  and noise-tinted terrain, gravel traps on corner exits, coloured tyre
+  stacks on the apexes, 100/50 brake boards with cone rows, sponsor boards
+  with readable words (HAIRPIN, DRIFT, OCTANE…), marker posts, a crowd-dot
+  grandstand and a pit building with parked cars at the start straight, a
+  start gantry, and the circuit name painted on the asphalt. The three
+  tracks are themed apart: Volta is a green GP circuit, Pretzel Park a
+  desert park, and Coastal Loop is a true island — sand beach, open sea,
+  an infield lagoon, a dock and sailboats. The whole static world is baked
+  once per track into an offscreen canvas, so frames stay fast and the
+  seeded screenshots stay byte-identical.
+- **v2 — broadcast HUD:** a running-order tower names every car with live
+  gaps (+0.5, +1.2…) under the LAP panel, and a pace-note callout
+  (▼ BRAKE — T2 RIGHT) names the next braking corner while you approach it.
 
 ## Files
 
@@ -55,8 +70,9 @@ Open `game/index.html` in desktop Chrome (no server, no network, no build step).
 | `game/src/car-physics.js` | Arcade car physics: steering curve, grip, handbrake drift, boost, walls |
 | `game/src/rival-ai.js` | Racing-line AI with rubber-banding and stuck recovery |
 | `game/src/race-state.js` | Screens, ordered checkpoint laps, positions, lap times, results |
-| `game/src/render.js` | World, cars, garage and results drawing |
-| `game/src/hud.js` | Edge-only HUD: LAP, position, SPEED, messages |
+| `game/src/render.js` | World, cars, garage and results drawing; bakes the static world per track |
+| `game/src/scenery.js` | Seeded trackside scenery: placement, per-track themes, the terrain noise field |
+| `game/src/hud.js` | Edge-only HUD: LAP, position, SPEED, running order, brake callouts, messages |
 | `game/src/minimap.js` | The corner track map with car dots |
 | `game/src/effects.js` | Smoke, sparks, skid marks, trauma shake |
 | `game/src/audio.js` | Synthesised WebAudio: engine, skid, countdown beeps |
